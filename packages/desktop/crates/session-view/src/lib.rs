@@ -229,9 +229,13 @@ pub trait TimelineHost: Sized + 'static {
 
     fn output_save_failed(&mut self, reason: String) { std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("save output: {reason}\n")).ok(); }
     fn output_save_reporter(&mut self) -> Box<dyn FnOnce(String) + Send> { Box::new(|why| { std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("save output: {why}\n")).ok(); }) }
-    fn session_title(&self, _session: &str) -> Option<String> {
-        None
-    }
+    fn session_title(&self, _session: &str) -> Option<String> { None }
+    /// TTS: read `text` aloud for `id` at `speed`; `stop_speaking` halts, `set_tts_speed` re-reads live.
+    fn speak(&mut self, _id: &str, _text: String, _speed: f32) {}
+    fn stop_speaking(&mut self) {}
+    fn set_tts_speed(&mut self, _speed: f32) {}
+    fn speaking(&self) -> Option<String> { None }
+    fn tts_speed(&self) -> f32 { 1.0 }
     /// Hosts with a local outbox can exclude undelivered bubbles from run status.
     fn timeline_busy(&self, transcript: &opencode_kit::model::Transcript) -> bool { transcript.busy() }
 
@@ -244,9 +248,7 @@ pub trait TimelineHost: Sized + 'static {
     fn is_session_executing(&self, session: &str) -> bool {
         !self.is_session_stopped(session) && self.is_session_live(session)
     }
-    fn is_session_stopped(&self, _session: &str) -> bool {
-        false
-    }
+    fn is_session_stopped(&self, _session: &str) -> bool { false }
     /// What session `session`'s run is doing: the one answer the turn's tail reads (Working's
     /// words, Move to background, Copy and Interrupted). Hosts that can stop runs or move work
     /// to the background say so here.
@@ -255,9 +257,7 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// The words in place of "Working" under a session that is still being started (Desktop's
     /// `PreparingSession` status line: "Creating worktree", "Starting session").
-    fn working_label_for(&self, _session: &str) -> Option<&'static str> {
-        None
-    }
+    fn working_label_for(&self, _session: &str) -> Option<&'static str> { None }
     /// What session `session` waits on the user for, which its status line says
     /// (`timeline-next/status.ts`): a permission, or an answer to a question.
     fn session_waiting(&self, _session: &str) -> Option<working::Waiting> {

@@ -274,6 +274,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::tabs::snooze::SnoozeFeature);
     b.with_feature(&crate::tabs::strip_motion::StripMotionFeature);
     b.with_feature(&crate::shell::navigation::NewNavigationFeature);
+    b.with_feature(&crate::surfaces::tts::TtsFeature);
     b.with_feature(&crate::plugin_host::PluginHostFeature);
     use crate::overlays::{escape_band, layer};
     macro_rules! pal_overlay {

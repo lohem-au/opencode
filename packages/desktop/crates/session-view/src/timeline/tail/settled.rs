@@ -1,7 +1,8 @@
 //! Settled turn footers (`settled_tail`) and shared footer widgets for `TurnTail` / `TurnFooter`.
 
 use opencode_kit::model::{Message, Part, Transcript};
-use rune::{El, Tx, row, text};
+use rune::{El, Icon, PopupMenu, Tx, icon, row, text};
+use rune_theme_opencode::icons as ic;
 
 use super::super::parts::{META, reply_meta, settled_hover, sources_of};
 use super::{render_turn_media, turn_footer_info};
@@ -29,8 +30,11 @@ pub(super) fn footer<S: TimelineHost>(
     if let Some(i) = reply {
         let chip = sources.filter(|_| shown || leaving).map(|c| crate::sources_chip::chip(s, p, c));
         let button = copy_button(s, p, &t.session, t.messages[i].id(), shown);
+        let speak = speak_button(s, p, &t.session, t.messages[i].id(), shown);
+        let speed = speed_chip(s, p);
         let margin = if chip.is_some() { 4.0 } else if label { 0.0 } else { COPY_AT.0 };
-        let mut content = row().key("actions").h(COPY).gap(4.0).center_y().child(button.ml(margin));
+        let mut content = row().key("actions").h(COPY).gap(4.0).center_y()
+            .child(button.ml(margin)).child(speak).child(speed);
         if shown || leaving {
             let meta = reply_meta(s, t, i);
             if !meta.is_empty() { content = content.child(meta_row(p, meta)); }
@@ -101,6 +105,104 @@ pub(super) fn copy_button<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &s
         .size(COPY, COPY).center().radius(4.0)
         .child(crate::copied::glyph(s, &copy_key, COPY_GLYPH, p.icon_muted));
     if enabled { copy_press(s, p, button, session, id, copy_key) } else { button.inert().a11y_hidden() }
+}
+
+/// Speaker glyph for the read-aloud button (legacy `tts-button.js` SPEAK_ICON).
+const SPEAK_ICON: Icon = Icon {
+    name: "tts-speak",
+    view: 24.0,
+    body: r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Read-aloud speeds the speed chip cycles through (legacy `RATES`).
+const TTS_SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
+
+/// The 20 pt speaker button: press reads this reply aloud (stop state swaps to the stop
+/// glyph while *this* message is being read). Inert placeholder while hidden so its fade
+/// stays bound on the active lane.
+pub(super) fn speak_button<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, enabled: bool) -> El {
+    let speaking = s.speaking().as_deref() == Some(id);
+    let label = if speaking { "Stop" } else { "Read aloud" };
+    let button = row().key("tts").role("button").label_static(label)
+        .size(COPY, COPY).center().radius(4.0)
+        .child(icon(if speaking { &ic::STOP } else { &SPEAK_ICON }, COPY_GLYPH).color(p.icon_muted));
+    if enabled { speak_press(s, p, button, session, id) } else { button.inert().a11y_hidden() }
+}
+
+/// Speed multiplier chip: press opens a dropdown of multipliers (the current one checked);
+/// while something is reading, the pick applies live (cancel-and-resume at the new speed,
+/// as legacy did).
+pub(super) fn speed_chip<S: TimelineHost>(s: &S, p: &Pal) -> El {
+    let speed = s.tts_speed();
+    let label = format!("{}x", speed);
+    let button = row().key("tts-speed").role("button")
+        .label_static("Read-aloud speed")
+        .size(COPY, COPY).center().radius(4.0)
+        .child(text(&label).font(META).color(p.icon_muted));
+    speed_press(s, p, button, speed)
+}
+
+/// Wire the speaker button: stop when *this* reply is being read, else read it at the
+/// current speed (the engine cancels any other reading). Text extraction mirrors
+/// `copy_press` (landed assistant text only).
+fn speak_press<S: TimelineHost>(s: &S, p: &Pal, button: El, session: &str, id: &str) -> El {
+    let (session, id) = (session.to_owned(), id.to_owned());
+    let speaking = s.speaking().as_deref() == Some(id.as_str());
+    let mut button = button.help(if speaking { "Stop" } else { "Read aloud" }).help_above();
+    if speaking { button = button.help_open(true); }
+    button.focus_inset(p).hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if s.line_hold().is_draining(&session, &id) || s.working_state().waiting_for_reply(&session, &id) { return; }
+            if s.speaking().as_deref() == Some(id.as_str()) {
+                s.stop_speaking();
+                tx.instant();
+                return;
+            }
+            let speed = s.tts_speed();
+            let text = s
+                .with_transcript(&session, |t| {
+                    t.messages.iter().find(|m| m.id() == id).and_then(|m| match m {
+                        Message::Assistant(a) => Some(
+                            a.parts
+                                .iter()
+                                .filter_map(|part| match part {
+                                    Part::Text { text } => Some(text.as_cow()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
+                        ),
+                        _ => None,
+                    })
+                })
+                .flatten();
+            if let Some(body) = text {
+                s.speak(&id, body, speed);
+                tx.instant();
+            }
+        })
+}
+
+/// Wire the speed chip: press opens a native dropdown of multipliers with the current one
+/// checked; picking one applies it live (the engine cancels and resumes the reading at the
+/// new multiplier).
+fn speed_press<S: TimelineHost>(_s: &S, p: &Pal, button: El, speed: f32) -> El {
+    button.help(format!("Read aloud at {}x; press to change speed", speed))
+        .help_above()
+        .focus_inset(p).hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let current = s.tts_speed();
+            let menu = PopupMenu::picker(
+                TTS_SPEEDS.iter().map(|v| (format!("{}x", v), format!("{}x", v))),
+                &format!("{}x", current),
+            );
+            tx.popup_menu(menu, "tts-speed", move |s: &mut S, picked, tx| {
+                if let Some(id) = picked.and_then(|id| id.strip_suffix('x')).and_then(|id| id.parse::<f32>().ok()) {
+                    s.set_tts_speed(id);
+                    tx.instant();
+                }
+            });
+        })
 }
 
 /// The footer's "Model · 1s", faint, with optional sent-time tooltip on duration (`opencode#67995`).

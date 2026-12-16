@@ -68,7 +68,7 @@ pub(crate) use crate::workspace::system::install;
 pub(crate) use crate::workspace::system::bundle;
 
 #[allow(unused_imports)]
-pub(crate) use crate::surfaces::{browser, egg, files, glitch, review, terminal, updater};
+pub(crate) use crate::surfaces::{browser, egg, files, glitch, review, terminal, tts, updater};
 #[cfg(feature = "office")]
 pub(crate) use crate::surfaces::office;
 

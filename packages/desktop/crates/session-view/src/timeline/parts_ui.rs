@@ -531,6 +531,11 @@ pub(super) fn build_reply_meta(
             )
         };
         items.push((label, false, tip));
+        // The sent time as HH:MM:SS beside the duration, revealed on hover like the other facts.
+        if done > 0 {
+            let t = rune::LocalTime::at(done);
+            items.push((format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second), false, None));
+        }
     }
     // The turn's tokens per second through its last step (`session-timeline-row.tsx:550-564`), to
     // one decimal ("42.0 tok/s", `message-content.tsx:1204-1213`; the TUI's `toFixed(1)`,

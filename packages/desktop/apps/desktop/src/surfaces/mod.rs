@@ -10,6 +10,7 @@ pub mod office;
 pub mod review;
 pub(crate) mod split;
 pub mod terminal;
+pub mod tts;
 pub mod updater;
 
 // The registration macro emits a linker section. Keep it outside Automations,
