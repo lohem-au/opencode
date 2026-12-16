@@ -8,4 +8,5 @@ pub mod glitch;
 pub mod office;
 pub mod review;
 pub mod terminal;
+pub mod tts;
 pub mod updater;

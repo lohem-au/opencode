@@ -1705,6 +1705,7 @@ checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
 ]
@@ -1821,6 +1822,7 @@ dependencies = [
  "opencode-feature-terminal-surface",
  "opencode-feature-timeline-extras",
  "opencode-feature-tips",
+ "opencode-feature-tts",
  "opencode-feature-updater",
  "opencode-feature-workspace-tools",
  "opencode-i18n",
@@ -2312,6 +2314,16 @@ dependencies = [
  "rune",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "opencode-feature-tts"
+version = "0.0.1"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+ "opencode-kernel",
+ "rune",
 ]
 
 [[package]]

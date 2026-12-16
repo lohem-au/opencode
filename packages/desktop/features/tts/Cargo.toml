@@ -1,0 +1,18 @@
+[package]
+name = "opencode-feature-tts"
+version = "0.0.1"
+description = "Text to Speech feature crate for OpenCode (Rune)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+opencode-kernel = { path = "../../crates/opencode-kernel" }
+rune.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSObject"] }
+
+[lints]
+workspace = true

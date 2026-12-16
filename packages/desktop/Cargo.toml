@@ -33,6 +33,7 @@ members = [
     "features/terminal-surface",
     "features/timeline-extras",
     "features/tips",
+    "features/tts",
     "features/updater",
     "features/workspace-tools",
     "crates/authenticode",

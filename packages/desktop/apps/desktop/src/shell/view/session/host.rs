@@ -240,6 +240,30 @@ impl session_view::TimelineHost for App {
         let _paused = rune::tracked::Paused::new();
         self.mention_title(session)
     }
+    fn speak(&mut self, id: &str, text: String, speed: f32) {
+        let state = self.kernel.slots.get_mut(&crate::surfaces::tts::TTS);
+        state.speaking = Some(id.to_owned());
+        state.speed = speed;
+        opencode_feature_tts::speak(&text, speed);
+    }
+    fn stop_speaking(&mut self) {
+        opencode_feature_tts::stop();
+    }
+    fn set_tts_speed(&mut self, speed: f32) {
+        let speaking = self.kernel.slots.get(&crate::surfaces::tts::TTS).speaking.is_some();
+        self.kernel.slots.get_mut(&crate::surfaces::tts::TTS).speed = speed;
+        // Live change: re-read the current message at the new multiplier (engine cancels
+        // and resumes); otherwise just record it for the next press.
+        if speaking {
+            opencode_feature_tts::set_speed(speed);
+        }
+    }
+    fn speaking(&self) -> Option<String> {
+        self.kernel.slots.get(&crate::surfaces::tts::TTS).speaking.clone()
+    }
+    fn tts_speed(&self) -> f32 {
+        self.kernel.slots.get(&crate::surfaces::tts::TTS).speed
+    }
     fn is_session_live(&self, session: &str) -> bool {
         state::is_session_live(self, session)
     }
