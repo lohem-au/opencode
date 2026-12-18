@@ -291,6 +291,10 @@ impl RowSpec {
                         crate::copied::stamp(s),
                         (meta, chip),
                         (favicons, footer_ver, footer_info, turn_media_ver),
+                        (
+                            s.speaking().as_deref() == Some(t.messages[reply.unwrap_or(anchor)].id()),
+                            s.tts_speed().to_bits(),
+                        ),
                     );
                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_TURN_FOOTER, ver);
                     if let Some(w) = cache && sealing.is_none() && !draining {

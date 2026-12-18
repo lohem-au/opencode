@@ -421,6 +421,9 @@ pub(super) struct TurnTailHashInputs<'a> {
     pub(super) anchor: usize,
     pub(super) is_active: bool,
     pub(super) copied: bool,
+    /// TTS slot stamp: whether this message is the one being read aloud and
+    /// the current speed multiplier, so a slot change rebuilds the row.
+    pub(super) tts: (bool, u32),
     pub(super) lane: super::super::tail::Lane,
     pub(super) fade_ver: Option<(
         bool,
@@ -496,6 +499,7 @@ pub(super) fn hash_turn_tail_ver(t: &Transcript, inp: TurnTailHashInputs<'_>) ->
         tail_geom,
         (inp.sources, inp.favicons, inp.meta),
         (inp.hint, inp.footer_ver, footer_info, inp.turn_media_ver),
+        inp.tts,
     );
     hash_content_ver(TAG_TURN_TAIL, ver)
 }
