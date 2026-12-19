@@ -1,13 +1,9 @@
-//! The TTS worker: reads reply text aloud through the macOS native speech
-//! engine in sentence-sized chunks, mirroring the legacy Web Speech add-on:
-//! chunks are read one after another so sentences get natural pauses, the
-//! voice is picked with the legacy preference order (Karen/en-AU first), and
-//! a live speed change cancels the in-flight chunk and resumes it at the new
-//! rate instead of restarting the whole message. Audio is rendered through an
-//! AVAudioEngine graph (player -> time pitch -> main mixer): the
-//! AVSpeechSynthesizer only generates buffers (normal rate 0.5) via
-//! `writeUtterance:toBufferCallback:`, and playback speed will live in the
-//! time-pitch unit.
+//! The TTS worker: speaks reply text through the macOS native speech engine
+//! (AVSpeechSynthesizer) in sentence-sized chunks, mirroring the legacy Web
+//! Speech add-on: chunks are read one after another so sentences get natural
+//! pauses, the voice is picked with the legacy preference order (Karen/en-AU
+//! first), and a live speed change cancels the in-flight chunk and resumes it
+//! at the new rate instead of restarting the whole message.
 //!
 //! The worker command loop stays serial and responsive: reading runs in its
 //! own walker thread, so `Stop` is always handled promptly. The AVSpeech FFI
@@ -143,164 +139,43 @@ fn run(rx: Receiver<Cmd>) {
 }
 
 /// macOS walker: reads `chunks` one after another on the walker thread, the
-/// only thread that touches the AVSpeech/AVAudio objects. The synthesizer
-/// generates buffers at `SPEED * 0.5` which the callback schedules on the
-/// player node (player -> main mixer; TimePitch attached but unused); a
-/// zero-length buffer ends an utterance. Stops when a newer `Speak`
-/// supersedes this ticket; resumes the current chunk at the new speed when
-/// a live speed change lands mid-chunk; pushes `Done` when all chunks are
-/// read.
+/// only thread that touches the AVSpeech objects. Stops when a newer `Speak`
+/// supersedes this ticket; resumes the current chunk when a live speed change
+/// landed mid-chunk; pushes `Done` when all chunks are read.
 #[cfg(target_os = "macos")]
 fn walk(chunks: Vec<String>, ticket: u64) {
-    use block2::RcBlock;
-
     let synthesizer = AVSpeechSynthesizer::new();
-    let engine = AVAudioEngine::new();
-    let player = AVAudioPlayerNode::new();
-    let time_pitch = AVAudioUnitTimePitch::new();
-    engine.attachNode(&player);
-    engine.attachNode(&time_pitch);
-    let main_mixer = engine.mainMixerNode();
-
     let voice = pick_voice();
-    // The graph is wired once, on the first synthesised buffer, using that
-    // buffer's format; later chunks reuse it.
-    let ready = AtomicBool::new(false);
     let mut idx = 0;
     while idx < chunks.len() {
         if GENERATION.load(Ordering::Acquire) != ticket {
-            teardown(&synthesizer, &engine, &player);
+            stop_speaking(&synthesizer);
             RUNNING.store(false, Ordering::Release);
             return;
         }
         if RESUMED.swap(false, Ordering::AcqRel) {
             stop_speaking(&synthesizer);
-            player.stop();
-            // Restart rendering so the next chunk plays.
-            player.play();
         }
+        let rate = (f32::from_bits(SPEED.load(Ordering::Acquire)) * 0.5).clamp(0.0, 1.0);
         let text = NSString::from_str(&chunks[idx]);
         let utterance = AVSpeechUtterance::speechUtteranceWithString(&text);
-        // The synthesiser's normal rate is 0.5, so the live `SPEED`
-        // multiplier (1.0 normal, 2.0 fast) scales it; a mid-chunk change
-        // resumes this chunk at the new rate via the RESUMED branch.
-        let speed = f32::from_bits(SPEED.load(Ordering::Acquire));
-        utterance.setRate(speed * 0.5);
+        utterance.setRate(rate);
         if let Some(voice) = &voice {
             utterance.setVoice(voice);
         }
-        // The callback runs on the synthesizer's thread: schedule non-zero
-        // buffers on the player; a zero-length buffer ends the utterance.
-        let end = AtomicBool::new(false);
-        // Playback-drain counters: `scheduled`/`frames` count what went to
-        // the player, `completed` counts handler fires.
-        let scheduled = AtomicU64::new(0);
-        let completed = AtomicU64::new(0);
-        let frames = AtomicU64::new(0);
-        // `AVAudioNodeCompletionHandler` is `void (^)(void)`.
-        let handler = RcBlock::new(|| {
-            completed.fetch_add(1, Ordering::Release);
-        });
-        let callback = RcBlock::new(|buffer: &AVAudioBuffer| {
-            if !ready.swap(true, Ordering::AcqRel) {
-                // Wire the graph around the synthesiser's own buffer format
-                // (the voice's audio-file settings) so scheduleBuffer's
-                // format checks pass, then start rendering.
-                let fmt = buffer.format();
-                // DIAGNOSTIC BISECT: player -> mainMixer directly, skipping
-                // the TimePitch unit; log both endpoint formats.
-                let out_fmt = engine.outputNode().outputFormatForBus(0);
-                eprintln!(
-                    "[tts-diag] outputNode fmt: sr={} ch={}",
-                    out_fmt.sampleRate(),
-                    out_fmt.channelCount()
-                );
-                let mix_fmt = main_mixer.outputFormatForBus(0);
-                eprintln!(
-                    "[tts-diag] mainMixer fmt: sr={} ch={}",
-                    mix_fmt.sampleRate(),
-                    mix_fmt.channelCount()
-                );
-                engine.connect(&player, &main_mixer, Some(&fmt));
-                engine.prepare();
-                let mut err_obj: *mut core::ffi::c_void = core::ptr::null_mut();
-                let started = engine.startAndReturnError(OutError(
-                    core::ptr::addr_of_mut!(err_obj).cast::<core::ffi::c_void>(),
-                ));
-                if !started && !err_obj.is_null() {
-                    let err: &NSError = unsafe { &*(err_obj as *const NSError) };
-                    eprintln!(
-                        "[tts-diag] start failed: domain={} code={} desc={}",
-                        err.domain(),
-                        err.code(),
-                        err.localizedDescription()
-                    );
-                }
-                player.play();
-                eprintln!(
-                    "[tts-diag] graph up: sr={} ch={} common={} interleaved={} frames={} started={} running={} player={}",
-                    fmt.sampleRate(),
-                    fmt.channelCount(),
-                    fmt.commonFormat(),
-                    fmt.isInterleaved(),
-                    buffer.frameLength(),
-                    started,
-                    engine.isRunning(),
-                    player.isPlaying()
-                );
-            }
-            if buffer.frameLength() == 0 {
-                eprintln!(
-                    "[tts-diag] end: scheduled={} completed={} frames={}",
-                    scheduled.load(Ordering::Acquire),
-                    completed.load(Ordering::Acquire),
-                    frames.load(Ordering::Acquire)
-                );
-                end.store(true, Ordering::Release);
-            } else {
-                scheduled.fetch_add(1, Ordering::Release);
-                frames.fetch_add(u64::from(buffer.frameLength()), Ordering::Release);
-                player.scheduleBuffer(
-                    buffer,
-                    Some(BlockPtr(core::ptr::NonNull::from(&*handler).cast())),
-                );
-            }
-        });
-        synthesizer.writeUtterance(
-            &utterance,
-            BlockPtr(core::ptr::NonNull::from(&*callback).cast()),
-        );
+        synthesizer.speakUtterance(&utterance);
+        // Let synthesis start before polling `isSpeaking`, and wait for the
+        // chunk to finish (or a Stop/Speed land).
+        std::thread::sleep(Duration::from_millis(60));
         let mut resumed = false;
-        while !end.load(Ordering::Acquire) {
+        while synthesizer.isSpeaking() {
             if GENERATION.load(Ordering::Acquire) != ticket {
-                teardown(&synthesizer, &engine, &player);
+                stop_speaking(&synthesizer);
                 RUNNING.store(false, Ordering::Release);
                 return;
             }
             if RESUMED.swap(false, Ordering::AcqRel) {
                 stop_speaking(&synthesizer);
-                player.stop();
-                // `stop` clears the queue and freezes sample time; restart
-                // rendering so the re-synthesised chunk plays.
-                player.play();
-                resumed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        // Playback drain: do not advance or tear down until every scheduled
-        // buffer's completion handler has fired; Stop stays immediate via
-        // the GENERATION/RESUMED checks.
-        while completed.load(Ordering::Acquire) < scheduled.load(Ordering::Acquire) {
-            if GENERATION.load(Ordering::Acquire) != ticket {
-                teardown(&synthesizer, &engine, &player);
-                RUNNING.store(false, Ordering::Release);
-                return;
-            }
-            if RESUMED.swap(false, Ordering::AcqRel) {
-                stop_speaking(&synthesizer);
-                player.stop();
-                player.play();
                 resumed = true;
                 break;
             }
@@ -311,22 +186,9 @@ fn walk(chunks: Vec<String>, ticket: u64) {
         }
         idx += 1;
     }
-    teardown(&synthesizer, &engine, &player);
+    stop_speaking(&synthesizer);
     RUNNING.store(false, Ordering::Release);
     push(Event::Done);
-}
-
-/// Halt generation, stop playback and stop the engine so the node refs can
-/// drop cleanly.
-#[cfg(target_os = "macos")]
-fn teardown(
-    synthesizer: &AVSpeechSynthesizer,
-    engine: &AVAudioEngine,
-    player: &AVAudioPlayerNode,
-) {
-    stop_speaking(synthesizer);
-    player.stop();
-    engine.stop();
 }
 
 /// Non-macOS walker: no native speech engine; fail so the button reverts.
@@ -437,44 +299,10 @@ mod av {
     type AVSpeechBoundary = i64;
     pub const AV_SPEECH_BOUNDARY_IMMEDIATE: AVSpeechBoundary = 0;
 
-    // Link the frameworks so their Objective-C classes are registered at startup.
+    // Link the framework so its Objective-C classes are registered at startup.
     #[link(name = "AVFoundation", kind = "framework")]
-    #[link(name = "AVFAudio", kind = "framework")]
     #[allow(unsafe_code)]
     unsafe extern "C" {}
-
-
-    /// Stand-in for an `NSError **` out parameter; we pass NULL and
-    /// ignore the error.
-    /// SAFETY: transparent over a C pointer, encoded as a pointer to an object.
-    #[repr(transparent)]
-    #[derive(PartialEq, Eq, Hash)]
-    pub struct OutError(pub *mut core::ffi::c_void);
-
-    // SAFETY: `OutError` is a C pointer; `NSError **` encodes as `^@`.
-    unsafe impl objc2::encode::Encode for OutError {
-        const ENCODING: objc2::encode::Encoding =
-            objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Object);
-    }
-
-    /// Stand-in for an ObjC block pointer: the `RcBlock`'s pointer is
-    /// passed directly, encoded as `#` (Block). This avoids the
-    /// `BlockFn`/HRTB bound on `&Block<dyn Fn(&AVAudioBuffer)>`.
-    /// SAFETY: transparent over a C pointer; the `RcBlock` stays alive
-    /// for the duration of the callbacks.
-    #[repr(transparent)]
-    #[derive(PartialEq, Eq, Hash)]
-    pub struct BlockPtr(pub core::ptr::NonNull<core::ffi::c_void>);
-
-    // SAFETY: `BlockPtr` is an ObjC block pointer; blocks encode as `#`.
-    unsafe impl objc2::encode::Encode for BlockPtr {
-        const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Block;
-    }
-
-    // SAFETY: `BlockPtr` is `repr(transparent)` over `NonNull`, so
-    // `Option<BlockPtr>` has the same layout; `None` passes a null block
-    // (used for the nullable `completionHandler:` argument).
-    unsafe impl objc2::encode::OptionEncode for BlockPtr {}
 
     objc2::extern_class!(
         #[unsafe(super(NSObject))]
@@ -520,184 +348,6 @@ mod av {
         );
     }
 
-    // AVAudioBuffer: the synthesized speech buffer handed to the
-    // writeUtterance callback; `frameLength` 0 signals the end of an
-    // utterance.
-    objc2::extern_class!(
-        #[unsafe(super(NSObject))]
-        #[derive(PartialEq, Eq, Hash)]
-        pub struct AVAudioBuffer;
-    );
-
-    impl AVAudioBuffer {
-        objc2::extern_methods!(
-            #[unsafe(method(frameLength))]
-            #[unsafe(method_family = none)]
-            pub fn frameLength(&self) -> u32;
-
-            #[unsafe(method(format))]
-            #[unsafe(method_family = none)]
-            pub fn format(&self) -> Retained<AVAudioFormat>;
-        );
-    }
-
-    // AVAudioFormat: only needed as the (nullable) format argument of
-    // connect:to:format:.
-    objc2::extern_class!(
-        #[unsafe(super(NSObject))]
-        #[derive(PartialEq, Eq, Hash)]
-        pub struct AVAudioFormat;
-    );
-
-    impl AVAudioFormat {
-        objc2::extern_methods!(
-            #[unsafe(method(sampleRate))]
-            #[unsafe(method_family = none)]
-            pub fn sampleRate(&self) -> f64;
-
-            // NS_ENUM(NSUInteger) -> encodes as 'Q' (unsigned long).
-            #[unsafe(method(commonFormat))]
-            #[unsafe(method_family = none)]
-            pub fn commonFormat(&self) -> u64;
-
-            #[unsafe(method(isInterleaved))]
-            #[unsafe(method_family = none)]
-            pub fn isInterleaved(&self) -> bool;
-
-            #[unsafe(method(channelCount))]
-            #[unsafe(method_family = none)]
-            pub fn channelCount(&self) -> u32;
-        );
-    }
-
-    // AVAudioNode: base class of the engine nodes.
-    objc2::extern_class!(
-        #[unsafe(super(NSObject))]
-        #[derive(PartialEq, Eq, Hash)]
-        pub struct AVAudioNode;
-    );
-
-    impl AVAudioNode {
-        objc2::extern_methods!(
-            // AVAudioNodeBus is NS_ENUM(NSUInteger) -> encodes as 'Q'.
-            #[unsafe(method(outputFormatForBus:))]
-            #[unsafe(method_family = none)]
-            pub fn outputFormatForBus(&self, bus: u64) -> Retained<AVAudioFormat>;
-        );
-    }
-
-    // AVAudioMixerNode: the engine's main mixer is the graph output.
-    objc2::extern_class!(
-        #[unsafe(super(AVAudioNode))]
-        #[derive(PartialEq, Eq, Hash)]
-        pub struct AVAudioMixerNode;
-    );
-
-    // AVAudioUnitTimePitch: time-stretch/pitch unit between the player and
-    // the mixer; `rate` stays 1.0 this checkpoint (speed wiring lands later).
-    objc2::extern_class!(
-        #[unsafe(super(AVAudioNode))]
-        #[derive(PartialEq, Eq, Hash)]
-        pub struct AVAudioUnitTimePitch;
-    );
-
-    impl AVAudioUnitTimePitch {
-        objc2::extern_methods!(
-            #[unsafe(method(new))]
-            #[unsafe(method_family = new)]
-            pub fn new() -> Retained<Self>;
-
-            #[unsafe(method(setRate:))]
-            #[unsafe(method_family = none)]
-            pub fn setRate(&self, rate: f32);
-        );
-    }
-
-    // AVAudioPlayerNode: plays the synthesized buffers scheduled by the
-    // writeUtterance callback.
-    objc2::extern_class!(
-        #[unsafe(super(AVAudioNode))]
-        #[derive(PartialEq, Eq, Hash)]
-        pub struct AVAudioPlayerNode;
-    );
-
-    impl AVAudioPlayerNode {
-        objc2::extern_methods!(
-            #[unsafe(method(new))]
-            #[unsafe(method_family = new)]
-            pub fn new() -> Retained<Self>;
-
-            // `completionHandler:` is a nullable block; pass `None` (NULL).
-            #[unsafe(method(scheduleBuffer:completionHandler:))]
-            #[unsafe(method_family = none)]
-            pub fn scheduleBuffer(&self, buffer: &AVAudioBuffer, handler: Option<BlockPtr>);
-
-            #[unsafe(method(play))]
-            #[unsafe(method_family = none)]
-            pub fn play(&self);
-
-            #[unsafe(method(stop))]
-            #[unsafe(method_family = none)]
-            pub fn stop(&self);
-
-            #[unsafe(method(isPlaying))]
-            #[unsafe(method_family = none)]
-            pub fn isPlaying(&self) -> bool;
-        );
-    }
-
-    // AVAudioEngine: the graph host (player -> time pitch -> main mixer).
-    objc2::extern_class!(
-        #[unsafe(super(NSObject))]
-        #[derive(PartialEq, Eq, Hash)]
-        pub struct AVAudioEngine;
-    );
-
-    impl AVAudioEngine {
-        objc2::extern_methods!(
-            #[unsafe(method(new))]
-            #[unsafe(method_family = new)]
-            pub fn new() -> Retained<Self>;
-
-            #[unsafe(method(attachNode:))]
-            #[unsafe(method_family = none)]
-            pub fn attachNode(&self, node: &AVAudioNode);
-
-            #[unsafe(method(connect:to:format:))]
-            #[unsafe(method_family = none)]
-            pub fn connect(
-                &self,
-                node: &AVAudioNode,
-                mixer: &AVAudioNode,
-                format: Option<&AVAudioFormat>,
-            );
-
-            #[unsafe(method(prepare))]
-            #[unsafe(method_family = none)]
-            pub fn prepare(&self);
-
-            #[unsafe(method(startAndReturnError:))]
-            #[unsafe(method_family = none)]
-            pub fn startAndReturnError(&self, outError: OutError) -> bool;
-
-            #[unsafe(method(isRunning))]
-            #[unsafe(method_family = none)]
-            pub fn isRunning(&self) -> bool;
-
-            #[unsafe(method(stop))]
-            #[unsafe(method_family = none)]
-            pub fn stop(&self);
-
-            #[unsafe(method(mainMixerNode))]
-            #[unsafe(method_family = none)]
-            pub fn mainMixerNode(&self) -> Retained<AVAudioMixerNode>;
-
-            #[unsafe(method(outputNode))]
-            #[unsafe(method_family = none)]
-            pub fn outputNode(&self) -> Retained<AVAudioNode>;
-        );
-    }
-
     objc2::extern_class!(
         #[unsafe(super(NSObject))]
         #[derive(PartialEq, Eq, Hash)]
@@ -713,17 +363,6 @@ mod av {
             #[unsafe(method(speakUtterance:))]
             #[unsafe(method_family = none)]
             pub fn speakUtterance(&self, utterance: &AVSpeechUtterance);
-
-            // Synthesis-only generation: buffers are handed to `callback`
-            // (zero-length buffer = end of utterance) instead of being
-            // played by the synthesizer.
-            #[unsafe(method(writeUtterance:toBufferCallback:))]
-            #[unsafe(method_family = none)]
-            pub fn writeUtterance(
-                &self,
-                utterance: &AVSpeechUtterance,
-                callback: BlockPtr,
-            );
 
             #[unsafe(method(stopSpeakingAtBoundary:))]
             #[unsafe(method_family = none)]
@@ -770,10 +409,6 @@ mod av {
 }
 
 #[cfg(target_os = "macos")]
-use av::{
-    pick_voice, AVAudioBuffer, AVAudioEngine, AVAudioPlayerNode, AVAudioUnitTimePitch,
-    AVSpeechSynthesizer, AV_SPEECH_BOUNDARY_IMMEDIATE, AVSpeechUtterance, BlockPtr,
-    OutError,
-};
+use av::{pick_voice, AVSpeechSynthesizer, AV_SPEECH_BOUNDARY_IMMEDIATE, AVSpeechUtterance};
 #[cfg(target_os = "macos")]
-use objc2_foundation::{NSError, NSString};
+use objc2_foundation::NSString;
